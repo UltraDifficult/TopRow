@@ -605,6 +605,52 @@ static void HookMethod(NSString *className, SEL sel, IMP replacement, IMP *origi
         *original = method_setImplementation(method, replacement);
 }
 
+// ---- diagnostics for the height after an input mode switch (iOS 25 and earlier) -------
+// Log only, nothing here changes a size. It records what UIKit is told the keyboard's
+// size is, and what the keyboard it then shows actually needs.
+
+static CGSize (*orig_keyboardSizeForInputMode)(id, SEL, id, id, long long);
+static void (*orig_probeSetKeyboardName)(id, SEL, NSString *, long long);
+
+// Skips repeats, which would push everything else out of the 40-line buffer. Main thread.
+static void TPRProbe(NSString *line) {
+    static NSString *last;
+    if ([line isEqualToString:last]) return;
+    last = [line copy];
+    TPRLog(@"probe %@", line);
+}
+
+static CGSize hook_keyboardSizeForInputMode(id self, SEL _cmd, id mode, id traits, long long type) {
+    CGSize size = orig_keyboardSizeForInputMode(self, _cmd, mode, traits, type);
+    if (NSThread.isMainThread)
+        TPRProbe([NSString stringWithFormat:@"size mode=%@ type=%lld -> %.0fx%.0f", mode, type, size.width, size.height]);
+    return size;
+}
+
+static void hook_probeSetKeyboardName(UIView *self, SEL _cmd, NSString *name, long long appearance) {
+    orig_probeSetKeyboardName(self, _cmd, name, appearance);
+    // Next runloop turn, so UIKit has had a chance to resize.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGRect design = CGRectZero;
+        TPRGetFrames(CallObject(self, @"keyboard"), &design, NULL);
+        TPRProbe([NSString stringWithFormat:@"shown %@ design=%.0fx%.0f view=%.0fx%.0f superview=%.0f window=%@",
+                  name, design.size.width, design.size.height, self.bounds.size.width, self.bounds.size.height,
+                  self.superview.bounds.size.height, self.window ? @"yes" : @"no"]);
+    });
+}
+
+static void HookHeightProbes(void) {
+    Method size = SizeMethod(@"UIKeyboardLayoutStar", @"keyboardSizeForInputMode:screenTraits:keyboardType:", 5);
+    if (size)
+        orig_keyboardSizeForInputMode = (CGSize (*)(id, SEL, id, id, long long))method_setImplementation(
+            size, (IMP)hook_keyboardSizeForInputMode);
+    else
+        TPRLog(@"probe: size method missing");
+    SEL nameSel = NSSelectorFromString(@"setKeyboardName:appearance:");
+    if (TargetMethod(@"UIKeyboardLayoutStar", nameSel))
+        HookMethod(@"UIKeyboardLayoutStar", nameSel, (IMP)hook_probeSetKeyboardName, (IMP *)&orig_probeSetKeyboardName);
+}
+
 // From the model identifier, not UIDevice: this runs in the dylib constructor, and touching
 // UIKit there can deadlock app launch against UIKit's own startup thread (0x8badf00d hangs).
 static BOOL IsPad(void) {
@@ -698,6 +744,8 @@ __attribute__((constructor)) static void TPRInit(void) {
             if (TargetMethod(@"TUIKBKeyView", @selector(layoutSubviews)))
                 HookMethod(@"TUIKBKeyView", @selector(layoutSubviews), (IMP)hook_keyViewLayoutSubviews,
                            (IMP *)&orig_keyViewLayoutSubviews);
+        } else {
+            HookHeightProbes();
         }
         SEL localizeSel = NSSelectorFromString(@"updateLocalizedKeysOnKeyplane:");
         if (TargetMethod(@"UIKeyboardLayoutStar", localizeSel))
